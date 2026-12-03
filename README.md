@@ -6,26 +6,54 @@ The interface borrows the compact keyboard-first flow of Walker/Rofi and uses a 
 
 Tested on MangoWC. The compositor must support the Wayland layer-shell protocol.
 
-## Build
+## Build on Arch Linux
 
-System packages: `gtk4`, `gtk4-layer-shell`, `rust`, `cargo`.
+Install the build tools and libraries from the official repositories.
+Arch's `rust` package includes Cargo.
 
 ```sh
+sudo pacman -Syu --needed git gcc pkgconf rust gtk4 gtk4-layer-shell
 git clone https://github.com/rpaloha/fzf-ultra.git
 cd fzf-ultra
 cargo build --release --locked
 ```
 
+Check the build from any terminal:
+
+```sh
+printf '%s\n' Firefox Helium mpv | ./target/release/fzf-ultra --filter fi
+```
+
 ## Install for the current user
+
+Run these commands from the repository root in your Wayland session:
 
 ```sh
 install -Dm755 target/release/fzf-ultra ~/.local/bin/fzf-ultra
+```
+
+For automatic startup with a compositor session that activates
+`graphical-session.target`, install the optional user service before running
+the launcher for the first time:
+
+```sh
 install -Dm644 systemd/fzf-ultra.service ~/.config/systemd/user/fzf-ultra.service
+systemctl --user import-environment WAYLAND_DISPLAY
 systemctl --user daemon-reload
 systemctl --user enable --now fzf-ultra.service
 ```
 
-Run `~/.local/bin/fzf-ultra toggle` to try the launcher. The first invocation also starts the daemon if needed. Use `show` or `hide` for explicit control.
+For automatic startup on later logins, the session must set
+`WAYLAND_DISPLAY` in the systemd user environment before starting the target.
+
+Open the launcher with:
+
+```sh
+~/.local/bin/fzf-ultra toggle
+```
+
+Without the service, this command starts the daemon on demand. Use `show`
+or `hide` for explicit control.
 
 Theme override: copy `assets/style.css` to `~/.config/fzf-ultra/style.css` and edit it. The service can be disabled with `systemctl --user disable --now fzf-ultra.service`.
 
@@ -34,7 +62,7 @@ Theme override: copy `assets/style.css` to `~/.config/fzf-ultra/style.css` and e
 The core fuzzy matcher can also filter arbitrary stdin lists:
 
 ```sh
-printf 'Firefox\nHelium\nmpv\n' | fzf-ultra --filter fi
+printf 'Firefox\nHelium\nmpv\n' | ~/.local/bin/fzf-ultra --filter fi
 ```
 
 ## Interactive stdin menu
@@ -43,7 +71,7 @@ Pass one item per line to `fzf-ultra --dmenu`. This example opens a picker
 with two sample station names and displays “Radio” in the search field:
 
 ```sh
-printf '%s\n' 'Station A' 'Station B' | fzf-ultra --dmenu --placeholder 'Radio'
+printf '%s\n' 'Station A' 'Station B' | ~/.local/bin/fzf-ultra --dmenu --placeholder 'Radio'
 ```
 
 Type to filter, use the arrow keys to choose an item, and press Enter.
