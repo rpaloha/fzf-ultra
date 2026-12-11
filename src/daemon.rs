@@ -2,6 +2,7 @@ use crate::fuzzy;
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use gio::prelude::*;
+use glib::variant::ToVariant;
 use gtk::gdk;
 use gtk::prelude::*;
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
@@ -142,11 +143,59 @@ struct Ui {
     window: gtk::ApplicationWindow,
     search: gtk::Entry,
     list: gtk::ListBox,
+    results: gtk::Stack,
+    menu_list: gtk::ListView,
+    menu_items: gtk::StringList,
+    menu_selection: gtk::SingleSelection,
     apps: Vec<AppEntry>,
     visible: Vec<usize>,
     menu: Option<Menu>,
     scroll: gtk::ScrolledWindow,
     _apps_monitor: gio::AppInfoMonitor,
+}
+
+fn results_scroll(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_min_content_height(130);
+    scroll.set_max_content_height(280);
+    scroll.set_propagate_natural_height(true);
+    scroll.set_child(Some(child));
+    scroll
+}
+
+fn menu_list(selection: &gtk::SingleSelection) -> gtk::ListView {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let label = gtk::Label::new(None);
+        label.add_css_class("result-row");
+        label.add_css_class("app-name");
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        item.set_child(Some(&label));
+        item.connect_selected_notify(move |item| {
+            // Apply the shared result-row selection style to the recycled label.
+            if item.is_selected() {
+                label.set_state_flags(gtk::StateFlags::SELECTED, false);
+            } else {
+                label.unset_state_flags(gtk::StateFlags::SELECTED);
+            }
+        });
+    });
+    factory.connect_bind(|_, item| {
+        let label = item.child().unwrap().downcast::<gtk::Label>().unwrap();
+        let text = item
+            .item()
+            .unwrap()
+            .downcast::<gtk::StringObject>()
+            .unwrap();
+        label.set_text(&text.string());
+    });
+    let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    list.add_css_class("results");
+    list.add_css_class("menu-results");
+    list.set_single_click_activate(false);
+    list
 }
 
 impl Ui {
@@ -176,13 +225,21 @@ impl Ui {
         list.add_css_class("results");
         list.set_selection_mode(gtk::SelectionMode::Single);
         list.set_activate_on_single_click(false);
-        let scroll = gtk::ScrolledWindow::new();
-        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroll.set_min_content_height(130);
-        scroll.set_max_content_height(280);
-        scroll.set_propagate_natural_height(true);
-        scroll.set_child(Some(&list));
-        panel.append(&scroll);
+        let scroll = results_scroll(&list);
+
+        let menu_items = gtk::StringList::new(&[]);
+        let menu_selection = gtk::SingleSelection::new(Some(menu_items.clone()));
+        let menu_list = menu_list(&menu_selection);
+        let empty_menu = gtk::Label::new(Some("Brak wyników"));
+        empty_menu.add_css_class("no-results");
+        let results = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
+            .build();
+        results.add_named(&scroll, Some("apps"));
+        results.add_named(&results_scroll(&menu_list), Some("menu"));
+        results.add_named(&results_scroll(&empty_menu), Some("empty-menu"));
+        panel.append(&results);
 
         let footer = gtk::Label::new(Some("↑ ↓ wybierz    Enter zatwierdź    Esc zamknij"));
         footer.add_css_class("footer");
@@ -197,6 +254,10 @@ impl Ui {
             window,
             search,
             list,
+            results,
+            menu_list,
+            menu_items,
+            menu_selection,
             apps,
             visible,
             menu: None,
@@ -206,55 +267,61 @@ impl Ui {
     }
 
     fn refresh(&mut self) {
+        let query = self.search.text();
+        if let Some(menu) = &self.menu {
+            self.visible = fuzzy::matches(&query, &menu.items, false)
+                .into_iter()
+                .map(|result| result.index)
+                .collect();
+            let rows: Vec<_> = self
+                .visible
+                .iter()
+                .map(|&index| menu.items[index].as_str())
+                .collect();
+            self.menu_items.splice(0, self.menu_items.n_items(), &rows);
+            if rows.is_empty() {
+                self.results.set_visible_child_name("empty-menu");
+            } else {
+                self.results.set_visible_child_name("menu");
+                self.menu_selection.set_selected(0);
+                if let Some(adjustment) = self.menu_list.vadjustment() {
+                    adjustment.set_value(0.0);
+                }
+            }
+            return;
+        }
+
+        self.results.set_visible_child_name("apps");
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
         self.visible.clear();
 
-        let query = self.search.text().to_string();
-        let app_search;
-        let search_values = if let Some(menu) = &self.menu {
-            &menu.items
-        } else {
-            app_search = self
-                .apps
-                .iter()
-                .map(|app| app.search_text.clone())
-                .collect();
-            &app_search
-        };
-        let found = fuzzy::matches(&query, search_values, false);
-        let limit = if self.menu.is_some() {
-            found.len()
-        } else {
-            MAX_RESULTS
-        };
-        for result in found.into_iter().take(limit) {
+        let search_values: Vec<_> = self
+            .apps
+            .iter()
+            .map(|app| app.search_text.clone())
+            .collect();
+        let found = fuzzy::matches(&query, &search_values, false);
+        for result in found.into_iter().take(MAX_RESULTS) {
             let row = gtk::ListBoxRow::new();
             row.add_css_class("result-row");
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            let mut description_text = "";
-            let title_text = if let Some(menu) = &self.menu {
-                &menu.items[result.index]
-            } else {
-                let app = &self.apps[result.index];
-                let image = match &app.icon {
-                    Some(icon) => gtk::Image::from_gicon(icon),
-                    None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
-                };
-                image.set_pixel_size(30);
-                line.append(&image);
-                description_text = &app.description;
-                &app.name
+            let app = &self.apps[result.index];
+            let image = match &app.icon {
+                Some(icon) => gtk::Image::from_gicon(icon),
+                None => gtk::Image::from_icon_name("application-x-executable-symbolic"),
             };
-            let title = gtk::Label::new(Some(title_text));
+            image.set_pixel_size(30);
+            line.append(&image);
+            let title = gtk::Label::new(Some(&app.name));
             title.add_css_class("app-name");
             title.set_xalign(0.0);
             title.set_ellipsize(gtk::pango::EllipsizeMode::End);
             labels.append(&title);
-            if !description_text.is_empty() {
-                let description = gtk::Label::new(Some(description_text));
+            if !app.description.is_empty() {
+                let description = gtk::Label::new(Some(&app.description));
                 description.add_css_class("app-description");
                 description.set_xalign(0.0);
                 description.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -280,6 +347,9 @@ impl Ui {
     }
 
     fn show(&mut self, menu: Option<Menu>) {
+        if self.menu.is_some() && menu.is_none() {
+            self.menu_items.splice(0, self.menu_items.n_items(), &[]);
+        }
         self.menu = menu;
         self.search.set_placeholder_text(Some(
             self.menu
@@ -294,12 +364,29 @@ impl Ui {
     }
 
     fn hide(&mut self) {
-        self.menu = None;
         self.window.set_visible(false);
+        if self.menu.take().is_some() {
+            self.menu_items.splice(0, self.menu_items.n_items(), &[]);
+            self.visible.clear();
+        }
     }
 
     fn move_selection(&self, delta: i32) {
         if self.visible.is_empty() {
+            return;
+        }
+        if self.menu.is_some() {
+            let current = self
+                .menu_selection
+                .selected()
+                .min(self.menu_items.n_items() - 1);
+            let next = current
+                .saturating_add_signed(delta)
+                .min(self.menu_items.n_items() - 1);
+            self.menu_selection.set_selected(next);
+            let _ = self
+                .menu_list
+                .activate_action("list.scroll-to-item", Some(&next.to_variant()));
             return;
         }
         let current = self.list.selected_row().map(|row| row.index()).unwrap_or(0);
@@ -313,8 +400,19 @@ impl Ui {
     }
 
     fn launch_selected(&mut self) {
-        let row = self.list.selected_row().map(|row| row.index()).unwrap_or(0);
-        let Some(app_index) = self.visible.get(row as usize).copied() else {
+        let row = if self.menu.is_some() {
+            self.menu_selection.selected() as usize
+        } else {
+            self.list
+                .selected_row()
+                .map(|row| row.index() as usize)
+                .unwrap_or(0)
+        };
+        self.launch_at(row);
+    }
+
+    fn launch_at(&mut self, row: usize) {
+        let Some(app_index) = self.visible.get(row).copied() else {
             return;
         };
         if let Some(menu) = &mut self.menu {
@@ -332,7 +430,9 @@ impl Ui {
 
 fn load_css() -> String {
     let path = glib::user_config_dir().join("fzf-ultra/style.css");
-    fs::read_to_string(path).unwrap_or_else(|_| STYLE.to_string())
+    let mut css = fs::read_to_string(path).unwrap_or_else(|_| STYLE.to_string());
+    css.push_str("\n.menu-results > row { background: transparent; padding: 0; }\n");
+    css
 }
 
 fn build_ui(app: &gtk::Application, mut receiver: UnboundedReceiver<Request>) {
@@ -355,6 +455,14 @@ fn build_ui(app: &gtk::Application, mut receiver: UnboundedReceiver<Request>) {
         ui.borrow().list.connect_row_activated(move |_, _| {
             if let Some(ui) = weak.upgrade() {
                 ui.borrow_mut().launch_selected();
+            }
+        });
+    }
+    {
+        let weak = weak_ui.clone();
+        ui.borrow().menu_list.connect_activate(move |_, position| {
+            if let Some(ui) = weak.upgrade() {
+                ui.borrow_mut().launch_at(position as usize);
             }
         });
     }
@@ -412,7 +520,9 @@ fn build_ui(app: &gtk::Application, mut receiver: UnboundedReceiver<Request>) {
             if let Some(ui) = weak.upgrade() {
                 let mut ui = ui.borrow_mut();
                 ui.apps = app_entries();
-                ui.refresh();
+                if ui.menu.is_none() {
+                    ui.refresh();
+                }
             }
         });
     }
