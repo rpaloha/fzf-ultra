@@ -96,9 +96,14 @@ fn listen(path: &Path, sender: UnboundedSender<Request>) -> io::Result<SocketCle
     }
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let uid = crate::current_uid()?;
     thread::spawn(move || {
         for connection in listener.incoming() {
             let Ok(stream) = connection else { continue };
+            match crate::peer_uid(&stream) {
+                Ok(peer) if peer == uid => {}
+                _ => continue,
+            }
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
             let mut reader = io::BufReader::new(stream);
